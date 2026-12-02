@@ -43,7 +43,7 @@ from typing import Any
 
 __version__ = "1.0.0"
 
-log = logging.getLogger("print-nozzler")
+log = logging.getLogger("nozzler")
 
 EXIT_OK, EXIT_USAGE, EXIT_ATTENTION, EXIT_UNREACHABLE, EXIT_JOB_FAILED = 0, 1, 2, 3, 4
 
@@ -103,7 +103,18 @@ class IppError(Exception):
 
 
 class PrinterUnreachable(Exception):
-    """Network-level failure: no route, refused, timeout, bad HTTP, ..."""
+    """Network-level failure: no route, refused, timeout, bad HTTP, ...
+
+    http_status is set when the printer did answer, but with an HTTP error.
+    """
+
+    def __init__(self, message: str, http_status: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+
+
+class TlsRequired(PrinterUnreachable):
+    """HTTP 426: the printer only accepts IPP over TLS (ipps://)."""
 
 
 def _enc_attr(tag: int, name: str, values: Any) -> bytes:
@@ -278,14 +289,16 @@ class IppClient:
                 conn = http.client.HTTPConnection(self.host, self.port, timeout=t)
             conn.request("POST", self.path, body=body,
                          headers={"Content-Type": "application/ipp",
-                                  "User-Agent": f"print-nozzler/{__version__}"})
+                                  "User-Agent": f"nozzler/{__version__}"})
             resp = conn.getresponse()
             data = resp.read()
             conn.close()
         except (OSError, socket.timeout, http.client.HTTPException, ssl.SSLError) as e:
             raise PrinterUnreachable(f"{self.uri}: {e}") from e
+        if resp.status == 426:
+            raise TlsRequired(f"{self.uri}: HTTP 426 {resp.reason}", 426)
         if resp.status != 200:
-            raise PrinterUnreachable(f"{self.uri}: HTTP {resp.status} {resp.reason}")
+            raise PrinterUnreachable(f"{self.uri}: HTTP {resp.status} {resp.reason}", resp.status)
         return data
 
     def call(self, operation: int, op_attrs=None, job_attrs=None, document: bytes = b"",
@@ -307,7 +320,7 @@ class IppClient:
     def print_job(self, document: bytes, doc_format: str, job_name: str,
                   job_attrs: list[tuple[int, str, Any]]) -> int:
         groups = self.call(OP_PRINT_JOB, op_attrs=[
-            (TAG_NAME, "requesting-user-name", "print-nozzler"),
+            (TAG_NAME, "requesting-user-name", "nozzler"),
             (TAG_NAME, "job-name", job_name),
             (TAG_MIME, "document-format", doc_format),
         ], job_attrs=job_attrs, document=document, timeout=max(self.timeout, 120))
@@ -319,7 +332,7 @@ class IppClient:
     def get_job_attributes(self, job_id: int) -> dict[str, Any]:
         groups = self.call(OP_GET_JOB_ATTRIBUTES, op_attrs=[
             (TAG_INTEGER, "job-id", job_id),
-            (TAG_NAME, "requesting-user-name", "print-nozzler"),
+            (TAG_NAME, "requesting-user-name", "nozzler"),
             (TAG_KEYWORD, "requested-attributes", ["job-state", "job-state-reasons",
                                                    "job-state-message", "job-impressions-completed"]),
         ])
@@ -328,7 +341,7 @@ class IppClient:
     def cancel_job(self, job_id: int) -> None:
         self.call(OP_CANCEL_JOB, op_attrs=[
             (TAG_INTEGER, "job-id", job_id),
-            (TAG_NAME, "requesting-user-name", "print-nozzler"),
+            (TAG_NAME, "requesting-user-name", "nozzler"),
         ])
 
 
@@ -338,6 +351,10 @@ def connect(host: str, port: int, path: str | None, tls: bool, timeout: float) -
     IPP Everywhere / AirPrint / Mopria printers almost always answer at
     /ipp/print. A few use /ipp or /ipp/printer, and CUPS queues live under
     /printers/<name>. If --path is given we use only that.
+
+    If the printer answers plain ipp:// with HTTP 426 (Upgrade Required), it
+    only accepts encrypted IPP, so we switch to ipps:// on the same port.
+    Many newer printers ship with unencrypted IPP turned off.
     """
     paths = [path] if path else ["/ipp/print", "/ipp", "/ipp/printer", "/"]
     last_err: Exception | None = None
@@ -352,11 +369,17 @@ def connect(host: str, port: int, path: str | None, tls: bool, timeout: float) -
             last_err = e
             log.debug("%s: %s", client.uri, e)
             continue
+        except TlsRequired:
+            if tls:
+                raise
+            log.info("Printer requires encrypted IPP (HTTP 426); switching to ipps://. "
+                     "Set PRINTER_TLS=true to skip this step.")
+            return connect(host, port, path, True, timeout)
         except PrinterUnreachable as e:
             last_err = e
             # A network failure will not be fixed by trying another path,
             # but an HTTP 404 might be.
-            if "HTTP 404" in str(e) or "HTTP 400" in str(e):
+            if e.http_status in (400, 404):
                 continue
             raise
     if isinstance(last_err, PrinterUnreachable):
@@ -566,7 +589,7 @@ class PhotoUnavailable(Exception):
 
 
 def _http_get(url: str, headers: dict[str, str] | None = None, timeout: float = 30) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": f"print-nozzler/{__version__}", **(headers or {})})
+    req = urllib.request.Request(url, headers={"User-Agent": f"nozzler/{__version__}", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
@@ -930,11 +953,11 @@ def send_webhook(url: str, fmt: str, event: str, severity: str, message: str,
         "message": message,
         "printer": {"host": printer_host, **(status.to_dict() if status else {})},
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-        "source": f"print-nozzler/{__version__}",
+        "source": f"nozzler/{__version__}",
         **extra,
     }
     title = f"Printer {printer_host}: {event.replace('_', ' ')}"
-    headers = {"User-Agent": f"print-nozzler/{__version__}"}
+    headers = {"User-Agent": f"nozzler/{__version__}"}
 
     if fmt == "discord":
         fields = []
@@ -1014,9 +1037,13 @@ class Runner:
         try:
             client, attrs = connect(a.printer, a.port, a.path, a.tls, a.timeout)
         except PrinterUnreachable as e:
+            if e.http_status:
+                why = (f"The printer answered but refused the request: {e}. "
+                       "Check the IPP path (PRINTER_PATH) and encryption (PRINTER_TLS) settings.")
+            else:
+                why = f"Could not reach the printer: {e}. It may be off, asleep, or off the network."
             if a.notify_unreachable:
-                self.notify("printer_unreachable", "critical",
-                            f"Could not reach the printer: {e}. It may be off, asleep, or off the network.")
+                self.notify("printer_unreachable", "critical", why)
             else:
                 log.error("Printer unreachable: %s", e)
             return EXIT_UNREACHABLE
@@ -1268,7 +1295,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    try:
+        args = parse_args(argv)
+    except SystemExit as e:
+        # argparse exits with 2 on bad arguments, which would collide with
+        # EXIT_ATTENTION. --help and --version exit with 0.
+        return EXIT_OK if e.code in (0, None) else EXIT_USAGE
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     try:

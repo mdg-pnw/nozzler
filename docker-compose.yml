@@ -1,0 +1,7 @@
+services:
+  nozzler:
+    build: .
+    image: nozzler
+    pull_policy: build        # always build locally; never look on Docker Hub
+    restart: unless-stopped
+    env_file: .env

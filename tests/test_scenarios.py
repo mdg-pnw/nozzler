@@ -11,6 +11,9 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
+import subprocess
+import tempfile
 import struct
 import sys
 import threading
@@ -26,6 +29,22 @@ def free_port() -> int:
     p = s.getsockname()[1]
     s.close()
     return p
+
+
+_tls_ctx = None
+
+
+def tls_context() -> ssl.SSLContext:
+    """Self-signed cert, like a printer's."""
+    global _tls_ctx
+    if _tls_ctx is None:
+        d = tempfile.mkdtemp()
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=EPSON-test", "-keyout", f"{d}/k.pem", "-out", f"{d}/c.pem"],
+                       check=True, capture_output=True)
+        _tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        _tls_ctx.load_cert_chain(f"{d}/c.pem", f"{d}/k.pem")
+    return _tls_ctx
 
 
 class MockPrinter:
@@ -45,6 +64,14 @@ class MockPrinter:
                 pass
 
             def do_POST(self):
+                if mock.scenario == "tls_only" and not isinstance(self.connection, ssl.SSLSocket):
+                    # Like newer Epson firmware: plain IPP refused with 426.
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    self.send_response(426, "Upgrade Required")
+                    self.send_header("Upgrade", "TLS/1.2,HTTP/1.1")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if self.path != "/ipp/print":
                     self.send_response(404)
                     self.end_headers()
@@ -69,7 +96,21 @@ class MockPrinter:
                 self.end_headers()
                 self.wfile.write(out)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), H)
+        server_cls = ThreadingHTTPServer
+        if scenario == "tls_only":
+            ctx = tls_context()
+
+            class PlainOrTls(ThreadingHTTPServer):
+                """One port, two protocols: TLS if the client starts a handshake."""
+
+                def get_request(self):
+                    sock, addr = self.socket.accept()
+                    if sock.recv(1, socket.MSG_PEEK) == b"\x16":
+                        sock = ctx.wrap_socket(sock, server_side=True)
+                    return sock, addr
+
+            server_cls = PlainOrTls
+        self.server = server_cls(("127.0.0.1", self.port), H)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def stop(self):
@@ -192,6 +233,8 @@ CASES = [
     ("job never finishes", "stuck", [], 4, ["print_failed"]),
     ("format rejected", "reject", [], 4, ["print_failed"]),
     ("job purged from history", "purged", [], 0, []),
+    ("TLS-only printer (HTTP 426), auto-switch", "tls_only", [], 0, []),
+    ("TLS-only printer, --tls set up front", "tls_only", ["--tls"], 0, []),
     ("low ink, warnings on", "low_ink", ["--notify-warnings"], 0, ["printer_warning"]),
     ("low ink, warnings off", "low_ink", [], 0, []),
     ("status only", "ok", ["--status-only"], 0, []),
@@ -263,13 +306,12 @@ def main():
         ok = rc == 0 and u.download_hits == [] and evts == []
         failures += not ok
         print(f"{'PASS' if ok else 'FAIL'}  photo: {label:18} -> falls back to test pattern, still prints")
-    try:
-        pk.parse_args(["127.0.0.1", "--pattern", "photo"])
-        ok = False
-    except SystemExit as e:
-        ok = e.code == 2
+    ok = pk.main(["127.0.0.1", "--pattern", "photo"]) == pk.EXIT_USAGE
     failures += not ok
-    print(f"{'PASS' if ok else 'FAIL'}  photo: missing key is a config error")
+    print(f"{'PASS' if ok else 'FAIL'}  photo: missing key is a config error (exit 1)")
+    ok = pk.main(["127.0.0.1", "--no-such-option"]) == pk.EXIT_USAGE and pk.main(["--version"]) == pk.EXIT_OK
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  bad option exits 1, --version exits 0")
 
     print(f"\n{'ALL PASSED' if not failures else f'{failures} FAILED'}")
     return 1 if failures else 0

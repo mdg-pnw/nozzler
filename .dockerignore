@@ -1,4 +1,9 @@
 tests/
-__pycache__/
-*.pyc
-*.md
+docs/
+**/*.md
+**/*.jpg
+**/__pycache__/
+**/*.pyc
+.env
+.env.*
+.git/
