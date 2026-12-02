@@ -11,7 +11,7 @@ You will need:
 ## 1. Get the code and create your settings file
 
 ```bash
-git clone https://github.com/<you>/nozzler.git
+git clone https://github.com/mdg-pnw/nozzler.git
 cd nozzler
 cp .env.example .env
 ```

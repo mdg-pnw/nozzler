@@ -1,5 +1,0 @@
-services:
-  nozzler:
-    image: nozzler
-    restart: unless-stopped
-    env_file: .env
